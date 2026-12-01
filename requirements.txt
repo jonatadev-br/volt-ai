@@ -2,7 +2,7 @@
 # Verified installable on Termux (Android aarch64) with Python 3.14.
 # Floors are the first releases that carry the security fixes (see SECURITY notes:
 # starlette multipart DoS, python-multipart boundary parsing, httpx proxy/env).
-starlette>=1.3.1
+starlette>=1.10.0
 uvicorn>=0.29.0
 httpx>=0.28.1
 websockets>=12.0
