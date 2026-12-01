@@ -1,4 +1,7 @@
 """Volt-AI HTTP + WebSocket server — Starlette (no FastAPI/pydantic)."""
+import hmac
+import os
+import secrets
 import socket
 import sys
 import time
@@ -9,6 +12,8 @@ from pathlib import Path
 
 import uvicorn
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import FileResponse, JSONResponse
 from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
@@ -31,6 +36,25 @@ from core.tools import _validate_path  # noqa: E402
 BASE_DIR = Path(__file__).parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 
+# One random token per run: the local UI gets it as an HttpOnly cookie, and every
+# mutating request + the chat WebSocket must present it. Blocks CSRF and lets a
+# second local process stop being able to drive the agent.
+APP_TOKEN = os.environ.get("VOLT_TOKEN") or secrets.token_urlsafe(32)
+COOKIE_NAME = "volt_token"
+MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def _is_authorized(cookies) -> bool:
+    return hmac.compare_digest(cookies.get(COOKIE_NAME, ""), APP_TOKEN)
+
+
+class TokenGuardMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request, call_next):
+        if request.method in MUTATING_METHODS and request.url.path.startswith("/api/"):
+            if not _is_authorized(request.cookies):
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return await call_next(request)
+
 
 def get_resource_path(relative_path: str) -> Path:
     if getattr(sys, "frozen", False):
@@ -41,7 +65,11 @@ def get_resource_path(relative_path: str) -> Path:
 # ------------------------------------------------------------------- handlers
 
 async def root(request):
-    return FileResponse(get_resource_path("frontend/index.html"))
+    response = FileResponse(get_resource_path("frontend/index.html"))
+    response.set_cookie(
+        COOKIE_NAME, APP_TOKEN, httponly=True, samesite="strict", path="/",
+    )
+    return response
 
 
 async def health(request):
@@ -192,7 +220,10 @@ async def ws_chat(websocket: WebSocket):
         allowed.add(f"http://{local_ip}:{port}")
     except Exception:
         pass
-    if origin and origin not in allowed:
+    if not origin or origin not in allowed:
+        await websocket.close(code=4003)
+        return
+    if not _is_authorized(websocket.cookies):
         await websocket.close(code=4003)
         return
     await websocket.accept()
@@ -204,20 +235,8 @@ async def ws_chat(websocket: WebSocket):
             if data.get("type") == "chat":
                 async for chunk in agent.chat(data.get("message", "")):
                     await websocket.send_json(chunk)
-            elif data.get("type") == "confirm_shell":
-                from core.tools import run_shell_confirmed, _check_blocklist
-                cmd = data.get("cmd", "")
-                if _check_blocklist(cmd):
-                    await websocket.send_json({
-                        "type": "tool_result", "name": "run_shell", "id": data.get("id"),
-                        "result": {"error": "Command blocked by safety policy"},
-                    })
-                else:
-                    result = run_shell_confirmed(cmd, data.get("cwd", "."))
-                    await websocket.send_json({
-                        "type": "tool_result", "name": "run_shell", "id": data.get("id"),
-                        "result": result,
-                    })
+            # NOTE: no "confirm_shell" branch. A WebSocket message must never be able
+            # to execute a command; shell always goes through run_shell() + safety.
     except WebSocketDisconnect:
         pass
     except Exception as e:  # noqa: BLE001
@@ -245,7 +264,10 @@ routes = [
     Mount("/static", app=StaticFiles(directory=str(get_resource_path("frontend"))), name="static"),
 ]
 
-app = Starlette(routes=routes)
+app = Starlette(
+    routes=routes,
+    middleware=[Middleware(TokenGuardMiddleware)],
+)
 
 
 def _open_browser(url: str):

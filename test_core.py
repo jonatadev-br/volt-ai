@@ -98,3 +98,42 @@ def test_skill_shell_assist():
     names = [t["function"]["name"] for t in skill.get_tools_schema()]
     assert "explain_command" in names
     assert "explain_and_confirm" in names
+
+
+# --------------------------------------------------------------- security guards
+
+def test_model_cannot_skip_shell_confirmation():
+    from core.tools import execute_tool, TOOL_FUNCTIONS
+
+    assert "run_shell_confirmed" not in TOOL_FUNCTIONS
+    result = execute_tool("run_shell", {"cmd": "id", "confirm": False, "cwd": "."})
+    assert result.get("needs_confirmation") is True
+    assert "stdout" not in result
+
+
+def test_unknown_args_are_dropped():
+    from core.tools import execute_tool
+
+    # a bogus kwarg must not raise "unexpected keyword argument"
+    result = execute_tool("list_dir", {"path": ".", "admin": True})
+    assert "unexpected keyword" not in str(result.get("error", ""))
+
+
+def test_fetch_url_blocks_private_targets():
+    import asyncio
+    from core.tools import fetch_url
+
+    for url in ("http://127.0.0.1:8080/x", "http://169.254.169.254/", "file:///etc/passwd"):
+        out = asyncio.run(fetch_url(url))
+        assert "error" in out, url
+
+
+def test_api_requests_require_session_cookie():
+    from starlette.testclient import TestClient
+    import main
+
+    client = TestClient(main.app)
+    assert client.post("/api/config/key", json={"provider_id": "x", "key": "y"}).status_code == 401
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert main.COOKIE_NAME in resp.cookies or main.COOKIE_NAME in client.cookies

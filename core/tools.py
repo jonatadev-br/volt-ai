@@ -1,11 +1,31 @@
+import ipaddress
 import os
+import socket
 import subprocess
 import httpx
 import json
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 from .config import load_config
+
+# Only these argument names may reach a native tool. Anything the model invents
+# (e.g. "confirm": false) is dropped before the call.
+ALLOWED_TOOL_ARGS: Dict[str, set] = {
+    "read_file": {"path"},
+    "write_file": {"path", "content"},
+    "list_dir": {"path"},
+    "run_shell": {"cmd", "cwd"},
+    "fetch_url": {"url"},
+}
+
+
+def _clean_args(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    allowed = ALLOWED_TOOL_ARGS.get(name)
+    if not allowed:
+        return args
+    return {k: v for k, v in args.items() if k in allowed}
 
 
 def _get_config():
@@ -101,15 +121,39 @@ def run_shell(cmd: str, cwd: str = ".", confirm: bool = True) -> Dict[str, Any]:
         return {"error": str(e)}
 
 
-def run_shell_confirmed(cmd: str, cwd: str = ".") -> Dict[str, Any]:
-    return run_shell(cmd, cwd, confirm=False)
+def _assert_public_url(url: str) -> None:
+    """Reject anything that is not a plain http(s) fetch of a public address."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("Only http(s) URLs are allowed")
+    host = parsed.hostname or ""
+    if not host:
+        raise ValueError("Invalid URL: missing host")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as exc:
+        raise ValueError(f"Cannot resolve host: {host}") from exc
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_multicast or ip.is_reserved or ip.is_unspecified):
+            raise ValueError(f"Blocked non-public address: {ip}")
 
 
 async def fetch_url(url: str) -> Dict[str, Any]:
     try:
         headers = {"User-Agent": "zyvo-clone/1.0"}
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-            resp = await client.get(url, headers=headers)
+        async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
+            resp = None
+            for _ in range(4):
+                _assert_public_url(url)
+                resp = await client.get(url, headers=headers)
+                if not resp.is_redirect:
+                    break
+                url = str(resp.next_request.url)
+            if resp is None or resp.is_redirect:
+                return {"error": "Too many redirects", "url": url}
             resp.raise_for_status()
         content_type = resp.headers.get("content-type", "")
         if "text/html" in content_type:
@@ -210,13 +254,15 @@ NATIVE_TOOLS = [
     }
 ]
 
+# NOTE: there is deliberately no "confirmed" variant here. Shell execution must
+# go through run_shell(), which always honours safety.shell_confirm, so a model
+# (or injected text) can never bypass the confirmation gate.
 TOOL_FUNCTIONS = {
     "read_file": read_file,
     "write_file": write_file,
     "list_dir": list_dir,
     "run_shell": run_shell,
     "fetch_url": fetch_url,
-    "run_shell_confirmed": run_shell_confirmed
 }
 
 
@@ -225,6 +271,7 @@ def execute_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
     func = TOOL_FUNCTIONS.get(name)
     if not func:
         return {"error": f"Unknown tool: {name}"}
+    args = _clean_args(name, args)
     try:
         import inspect
         if inspect.iscoroutinefunction(func):
@@ -240,6 +287,7 @@ async def execute_tool_async(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
     func = TOOL_FUNCTIONS.get(name)
     if not func:
         return {"error": f"Unknown tool: {name}"}
+    args = _clean_args(name, args)
     try:
         import inspect
         if inspect.iscoroutinefunction(func):

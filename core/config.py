@@ -287,6 +287,11 @@ def test_provider_connection(provider_id: str, config: AppConfig) -> tuple:
     base_url = (params.get("api_base") or "").rstrip("/")
     if not base_url:
         return False, "Base URL not set"
+    if base_url.startswith("http://"):
+        host = base_url.split("//", 1)[1].split("/", 1)[0].split(":")[0]
+        # plain http only makes sense for a model running on this machine/LAN
+        if host not in ("127.0.0.1", "localhost", "::1") and not host.startswith(("10.", "192.168.", "172.")):
+            return False, "Use https:// for remote providers"
     try:
         resp = httpx.post(
             f"{base_url}/chat/completions",
@@ -303,7 +308,8 @@ def test_provider_connection(provider_id: str, config: AppConfig) -> tuple:
             timeout=20,
         )
         if resp.status_code >= 400:
-            return False, f"HTTP {resp.status_code}: {resp.text[:200]}"
+            # never echo the provider's body into the UI/logs
+            return False, f"HTTP {resp.status_code}"
         return True, "OK"
     except Exception as e:
         return False, str(e)

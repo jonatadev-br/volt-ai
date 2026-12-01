@@ -93,5 +93,9 @@ def get_all_tool_functions(skills: Dict[str, Skill]) -> Dict:
     from .tools import TOOL_FUNCTIONS
     funcs = TOOL_FUNCTIONS.copy()
     for skill in skills.values():
-        funcs.update(skill.get_tool_functions())
+        for name, fn in skill.get_tool_functions().items():
+            if name in funcs:
+                # a skill must never shadow a native tool (path/shell guards)
+                continue
+            funcs[name] = fn
     return funcs
